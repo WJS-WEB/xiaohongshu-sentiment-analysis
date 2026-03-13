@@ -1,0 +1,56 @@
+=================================================================
+          快速上传到GitHub - 3步完成
+=================================================================
+
+【第1步】在GitHub创建仓库
+-----------------------------------------------------------------
+1. 访问: https://github.com/new
+2. 仓库名: xiaohongshu-sentiment-analysis
+3. 描述: 小红书舆情分析系统 - 自动爬取评论并生成PDF报告
+4. 选择: Public (公开) 或 Private (私有)
+5. ⚠️ 不要勾选 "Initialize with README"
+6. 点击 "Create repository"
+
+【第2步】关联远程仓库
+-----------------------------------------------------------------
+复制并执行以下命令（替换 YOUR_USERNAME 为你的GitHub用户名）:
+
+git remote add origin https://github.com/YOUR_USERNAME/xiaohongshu-sentiment-analysis.git
+git branch -M main
+
+【第3步】推送代码
+-----------------------------------------------------------------
+git push -u origin main
+
+如果需要输入用户名和密码:
+- Username: 你的GitHub用户名
+- Password: 使用Personal Access Token (不是GitHub密码)
+
+获取Token: https://github.com/settings/tokens
+权限选择: repo (勾选所有repo相关权限)
+
+=================================================================
+
+【完整命令示例】
+假设你的GitHub用户名是 "zhangsan":
+
+git remote add origin https://github.com/zhangsan/xiaohongshu-sentiment-analysis.git
+git branch -M main
+git push -u origin main
+
+=================================================================
+
+【推送成功后】
+你的项目地址: https://github.com/YOUR_USERNAME/xiaohongshu-sentiment-analysis
+
+【可选：添加项目标签】
+在GitHub仓库页面点击设置图标，添加以下Topics:
+- xiaohongshu
+- sentiment-analysis
+- web-scraping
+- python
+- selenium
+- pdf-report
+
+=================================================================
+详细说明请查看: GITHUB_UPLOAD_GUIDE.md
