@@ -1,0 +1,38 @@
+# 项目文件
+*.pyc
+__pycache__/
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.log
+
+# 虚拟环境
+venv/
+env/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 测试数据（可选：如果不想上传测试数据，取消下面的注释）
+# *.csv
+# *.pdf
+debug_page.html
+
+# 临时文件
+*.tmp
+*.bak

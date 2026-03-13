@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"from xhs_scraper import XHSCommentScraper; print\\(''模块导入成功''\\)\")",
+      "Bash(python scrape.py \"http://xhslink.com/o/4GimArbo9v4\" 100)",
+      "Bash(python check_status.py)",
+      "Bash(python scrape.py \"http://xhslink.com/o/4GimArbo9v4\" 150)",
+      "Bash(ls -lt xhs_comments_*.csv)",
+      "Bash(python generate_report.py xhs_comments_20260312_170706.csv)",
+      "Bash(pip install:*)",
+      "Bash(ls -lh *.pdf)",
+      "Bash(python QUICKSTART.py)",
+      "Bash(ls -lh *.md *.txt)",
+      "Read(//d/xm/trae/cc/**)",
+      "Bash(python DEMO.py)",
+      "Bash(PROJECT_CHECKLIST.txt:*)",
+      "Bash(git add:*)"
+    ]
+  }
+}
