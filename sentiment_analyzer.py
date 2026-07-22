@@ -5,28 +5,47 @@
 对爬取的评论数据进行情感分析和统计
 """
 
-import pandas as pd
 import re
-from collections import Counter
-from datetime import datetime
+
 import jieba
 import jieba.analyse
+import pandas as pd
 
 
 class SentimentAnalyzer:
-    def __init__(self, csv_file):
+    REQUIRED_COLUMNS = ('用户名', '评论内容', '发布时间', '点赞数')
+
+    def __init__(self, csv_file=None, dataframe=None):
         """初始化分析器"""
         self.csv_file = csv_file
-        self.df = None
+        self.df = dataframe.copy() if dataframe is not None else None
         self.analysis_result = {}
+        self.last_error = None
 
     def load_data(self):
         """加载CSV数据"""
         try:
-            self.df = pd.read_csv(self.csv_file, encoding='utf-8-sig')
+            if self.df is None:
+                if not self.csv_file:
+                    raise ValueError('未提供 CSV 文件或 DataFrame')
+                self.df = pd.read_csv(self.csv_file, encoding='utf-8-sig')
+            missing_columns = [column for column in self.REQUIRED_COLUMNS if column not in self.df.columns]
+            if missing_columns:
+                raise ValueError(f"缺少必要字段: {', '.join(missing_columns)}")
+            if self.df.empty:
+                raise ValueError('CSV 中没有评论数据')
+            self.df = self.df.copy()
+            self.df['用户名'] = self.df['用户名'].fillna('').astype(str).str.strip()
+            self.df['评论内容'] = self.df['评论内容'].fillna('').astype(str).str.strip()
+            self.df['发布时间'] = self.df['发布时间'].fillna('').astype(str).str.strip()
+            self.df['点赞数'] = self.df['点赞数'].fillna('赞')
+            self.df = self.df[self.df['评论内容'] != ''].reset_index(drop=True)
+            if self.df.empty:
+                raise ValueError('CSV 中没有有效评论内容')
             print(f"成功加载 {len(self.df)} 条评论数据")
             return True
         except Exception as e:
+            self.last_error = str(e)
             print(f"加载数据失败: {e}")
             return False
 
@@ -35,49 +54,50 @@ class SentimentAnalyzer:
         if self.df is None:
             return None
 
-        stats = {
-            '总评论数': len(self.df),
-            '用户数': self.df['用户名'].nunique(),
-            '平均评论长度': self.df['评论内容'].str.len().mean(),
-            '最长评论长度': self.df['评论内容'].str.len().max(),
-            '最短评论长度': self.df['评论内容'].str.len().min(),
-        }
-
-        # 点赞数统计
+        lengths = self.df['评论内容'].str.len()
         likes = self.df['点赞数'].apply(self._parse_likes)
-        stats['总点赞数'] = likes.sum()
-        stats['平均点赞数'] = likes.mean()
-        stats['最高点赞数'] = likes.max()
+        stats = {
+            '总评论数': int(len(self.df)),
+            '用户数': int(self.df.loc[self.df['用户名'] != '', '用户名'].nunique()),
+            '平均评论长度': float(lengths.mean()),
+            '最长评论长度': int(lengths.max()),
+            '最短评论长度': int(lengths.min()),
+            '总点赞数': int(likes.sum()),
+            '平均点赞数': float(likes.mean()),
+            '最高点赞数': int(likes.max()),
+        }
 
         self.analysis_result['基础统计'] = stats
         return stats
 
     def _parse_likes(self, like_str):
         """解析点赞数"""
-        if pd.isna(like_str) or like_str == '赞':
+        if pd.isna(like_str):
             return 0
-        try:
-            return int(re.sub(r'[^\d]', '', str(like_str)))
-        except:
+        text = str(like_str).strip().lower().replace(',', '')
+        if not text or text == '赞':
             return 0
+        match = re.search(r'(\d+(?:\.\d+)?)\s*(万|千|w|k)?', text)
+        if not match:
+            return 0
+        value = float(match.group(1))
+        multiplier = {'万': 10000, 'w': 10000, '千': 1000, 'k': 1000}.get(match.group(2), 1)
+        return max(0, int(value * multiplier))
 
     def sentiment_analysis(self):
         """情感分析"""
         if self.df is None:
             return None
 
-        # 简单的情感词典
         positive_words = ['好', '棒', '赞', '喜欢', '支持', '优秀', '厉害', '不错', '感谢', '有用', '推荐']
         negative_words = ['差', '烂', '垃圾', '骗', '假', '坑', '失望', '后悔', '不行', '问题', '难用']
-        neutral_words = ['怎么', '什么', '哪里', '如何', '请问', '吗', '呢']
 
         sentiments = []
         for content in self.df['评论内容']:
-            content_str = str(content).lower()
+            content_str = content.lower()
 
             pos_count = sum(1 for word in positive_words if word in content_str)
             neg_count = sum(1 for word in negative_words if word in content_str)
-            neu_count = sum(1 for word in neutral_words if word in content_str)
 
             if pos_count > neg_count:
                 sentiments.append('正面')
@@ -88,13 +108,17 @@ class SentimentAnalyzer:
 
         self.df['情感倾向'] = sentiments
 
+        total = len(sentiments)
+        positive_count = sentiments.count('正面')
+        negative_count = sentiments.count('负面')
+        neutral_count = sentiments.count('中性')
         sentiment_stats = {
-            '正面评论数': sentiments.count('正面'),
-            '负面评论数': sentiments.count('负面'),
-            '中性评论数': sentiments.count('中性'),
-            '正面占比': f"{sentiments.count('正面')/len(sentiments)*100:.1f}%",
-            '负面占比': f"{sentiments.count('负面')/len(sentiments)*100:.1f}%",
-            '中性占比': f"{sentiments.count('中性')/len(sentiments)*100:.1f}%",
+            '正面评论数': positive_count,
+            '负面评论数': negative_count,
+            '中性评论数': neutral_count,
+            '正面占比': f"{positive_count / total * 100:.1f}%",
+            '负面占比': f"{negative_count / total * 100:.1f}%",
+            '中性占比': f"{neutral_count / total * 100:.1f}%",
         }
 
         self.analysis_result['情感分析'] = sentiment_stats
@@ -105,13 +129,9 @@ class SentimentAnalyzer:
         if self.df is None:
             return None
 
-        # 合并所有评论内容
         all_text = ' '.join(self.df['评论内容'].astype(str))
-
-        # 使用jieba提取关键词
         keywords = jieba.analyse.extract_tags(all_text, topK=top_n, withWeight=True)
-
-        keyword_list = [{'关键词': word, '权重': f"{weight:.4f}"} for word, weight in keywords]
+        keyword_list = [{'关键词': word, '权重': float(weight)} for word, weight in keywords]
 
         self.analysis_result['关键词'] = keyword_list
         return keyword_list
@@ -121,19 +141,17 @@ class SentimentAnalyzer:
         if self.df is None:
             return None
 
-        # 解析点赞数
         self.df['点赞数值'] = self.df['点赞数'].apply(self._parse_likes)
-
-        # 按点赞数排序
         hot_df = self.df.nlargest(top_n, '点赞数值')
 
         hot_comments = []
         for _, row in hot_df.iterrows():
+            content = str(row['评论内容'])
             hot_comments.append({
-                '用户名': row['用户名'],
-                '评论内容': row['评论内容'][:100] + '...' if len(str(row['评论内容'])) > 100 else row['评论内容'],
-                '点赞数': row['点赞数'],
-                '发布时间': row['发布时间']
+                '用户名': str(row['用户名']),
+                '评论内容': content[:100] + '...' if len(content) > 100 else content,
+                '点赞数': int(row['点赞数值']),
+                '发布时间': str(row['发布时间'])
             })
 
         self.analysis_result['热门评论'] = hot_comments
@@ -146,7 +164,7 @@ class SentimentAnalyzer:
 
         user_counts = self.df['用户名'].value_counts().head(top_n)
 
-        active_users = [{'用户名': user, '评论数': count} for user, count in user_counts.items()]
+        active_users = [{'用户名': str(user), '评论数': int(count)} for user, count in user_counts.items()]
 
         self.analysis_result['活跃用户'] = active_users
         return active_users
@@ -156,7 +174,6 @@ class SentimentAnalyzer:
         if self.df is None:
             return None
 
-        time_pattern = r'(\d+)(小时|分钟|天|昨天|今天)'
         time_dist = {'小时内': 0, '天内': 0, '其他': 0}
 
         for time_str in self.df['发布时间']:

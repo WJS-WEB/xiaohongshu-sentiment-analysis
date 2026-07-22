@@ -11,8 +11,10 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import cm
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from datetime import datetime
+from html import escape
 import os
 
 
@@ -32,23 +34,25 @@ class ReportGenerator:
 
     def _register_fonts(self):
         """注册中文字体"""
+        if hasattr(self, 'font_name'):
+            return
         try:
-            # 尝试使用系统字体
             font_paths = [
-                'C:/Windows/Fonts/simhei.ttf',  # 黑体
-                'C:/Windows/Fonts/simsun.ttc',  # 宋体
-                'C:/Windows/Fonts/msyh.ttc',    # 微软雅黑
+                'C:/Windows/Fonts/simhei.ttf',
+                'C:/Windows/Fonts/msyh.ttf',
+                '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+                '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
             ]
 
             for font_path in font_paths:
                 if os.path.exists(font_path):
                     pdfmetrics.registerFont(TTFont('Chinese', font_path))
-                    print(f"成功注册字体: {font_path}")
+                    self.font_name = 'Chinese'
                     return
-
-            print("警告: 未找到中文字体，将使用默认字体")
-        except Exception as e:
-            print(f"注册字体失败: {e}")
+        except Exception:
+            pass
+        pdfmetrics.registerFont(UnicodeCIDFont('STSong-Light'))
+        self.font_name = 'STSong-Light'
 
     def _create_custom_styles(self):
         """创建自定义样式"""
@@ -56,7 +60,7 @@ class ReportGenerator:
         self.title_style = ParagraphStyle(
             'CustomTitle',
             parent=self.styles['Heading1'],
-            fontName='Chinese',
+            fontName=self.font_name,
             fontSize=24,
             textColor=colors.HexColor('#1a1a1a'),
             spaceAfter=30,
@@ -67,7 +71,7 @@ class ReportGenerator:
         self.heading1_style = ParagraphStyle(
             'CustomHeading1',
             parent=self.styles['Heading1'],
-            fontName='Chinese',
+            fontName=self.font_name,
             fontSize=16,
             textColor=colors.HexColor('#2c3e50'),
             spaceAfter=12,
@@ -78,7 +82,7 @@ class ReportGenerator:
         self.heading2_style = ParagraphStyle(
             'CustomHeading2',
             parent=self.styles['Heading2'],
-            fontName='Chinese',
+            fontName=self.font_name,
             fontSize=14,
             textColor=colors.HexColor('#34495e'),
             spaceAfter=10,
@@ -89,7 +93,7 @@ class ReportGenerator:
         self.body_style = ParagraphStyle(
             'CustomBody',
             parent=self.styles['BodyText'],
-            fontName='Chinese',
+            fontName=self.font_name,
             fontSize=11,
             textColor=colors.HexColor('#333333'),
             spaceAfter=6,
@@ -128,7 +132,7 @@ class ReportGenerator:
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#3498db')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
             ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, -1), 'Chinese'),
+            ('FONTNAME', (0, 0), (-1, -1), self.font_name),
             ('FONTSIZE', (0, 0), (-1, 0), 12),
             ('FONTSIZE', (0, 1), (-1, -1), 10),
             ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
@@ -157,7 +161,7 @@ class ReportGenerator:
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#2ecc71')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
             ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, -1), 'Chinese'),
+            ('FONTNAME', (0, 0), (-1, -1), self.font_name),
             ('FONTSIZE', (0, 0), (-1, 0), 12),
             ('FONTSIZE', (0, 1), (-1, -1), 10),
             ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
@@ -204,7 +208,7 @@ class ReportGenerator:
                 ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e74c3c')),
                 ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
                 ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-                ('FONTNAME', (0, 0), (-1, -1), 'Chinese'),
+                ('FONTNAME', (0, 0), (-1, -1), self.font_name),
                 ('FONTSIZE', (0, 0), (-1, 0), 12),
                 ('FONTSIZE', (0, 1), (-1, -1), 10),
                 ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
@@ -229,11 +233,12 @@ class ReportGenerator:
         if hot_comments:
             for idx, comment in enumerate(hot_comments, 1):
                 # 评论标题
-                comment_title = f"<b>#{idx} {comment.get('用户名', '匿名用户')}</b> | 点赞: {comment.get('点赞数', 0)} | {comment.get('发布时间', '')}"
+                username = escape(str(comment.get('用户名', '匿名用户')))
+                published_at = escape(str(comment.get('发布时间', '')))
+                comment_title = f"<b>#{idx} {username}</b> | 点赞: {comment.get('点赞数', 0)} | {published_at}"
                 self.story.append(Paragraph(comment_title, self.heading2_style))
 
-                # 评论内容
-                content = comment.get('评论内容', '').replace('\n', '<br/>')
+                content = escape(str(comment.get('评论内容', ''))).replace('\n', '<br/>')
                 self.story.append(Paragraph(content, self.body_style))
                 self.story.append(Spacer(1, 0.3*cm))
         else:
@@ -261,7 +266,7 @@ class ReportGenerator:
                 ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#9b59b6')),
                 ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
                 ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-                ('FONTNAME', (0, 0), (-1, -1), 'Chinese'),
+                ('FONTNAME', (0, 0), (-1, -1), self.font_name),
                 ('FONTSIZE', (0, 0), (-1, 0), 12),
                 ('FONTSIZE', (0, 1), (-1, -1), 10),
                 ('BOTTOMPADDING', (0, 0), (-1, 0), 12),

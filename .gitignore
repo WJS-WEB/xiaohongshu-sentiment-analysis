@@ -36,3 +36,5 @@ debug_page.html
 # 临时文件
 *.tmp
 *.bak
+api/data/
+storage/

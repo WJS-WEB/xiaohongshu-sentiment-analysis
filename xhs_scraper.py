@@ -9,7 +9,9 @@ import time
 import json
 import csv
 import re
+import os
 from datetime import datetime
+os.environ.setdefault('WDM_LOCAL', '1')
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
