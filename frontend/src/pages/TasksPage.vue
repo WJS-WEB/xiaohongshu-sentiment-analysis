@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { FileUp, Link2, Plus, Search } from 'lucide-vue-next'
 import PageHeader from '@/components/PageHeader.vue'
 import TaskTable from '@/components/TaskTable.vue'
 import { taskApi } from '@/api/tasks'
+import { useTaskAutoRefresh } from '@/composables/useTaskAutoRefresh'
 import { useTaskStore } from '@/stores/tasks'
 
 const store = useTaskStore()
@@ -17,6 +18,7 @@ const file = ref<File>()
 const keyword = ref('')
 const status = ref('all')
 const submitting = ref(false)
+const { refresh } = useTaskAutoRefresh()
 
 const filteredTasks = computed(() => store.tasks.filter((task) => {
   const matchesKeyword = !keyword.value || `${task.sourceName}${task.id}`.toLowerCase().includes(keyword.value.toLowerCase())
@@ -32,7 +34,7 @@ const submit = async () => {
     if (mode.value === 'scrape') await taskApi.createScrape({ noteUrl: noteUrl.value, maxComments: maxComments.value })
     else await taskApi.importCsv(file.value!)
     ElMessage.success('任务创建成功')
-    await store.fetchTasks()
+    await refresh()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '任务创建失败')
   } finally {
@@ -46,7 +48,6 @@ const chooseFile = (event: Event) => {
   file.value = selected
 }
 
-onMounted(() => store.fetchTasks())
 </script>
 
 <template>

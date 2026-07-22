@@ -1,11 +1,9 @@
 import csv
 import io
 import json
-import re
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pandas as pd
@@ -13,10 +11,16 @@ from sqlalchemy import func, or_, select
 
 from api.models import AnalysisResult, Artifact, Comment, Task, TaskEvent
 from report_generator import ReportGenerator
+from safety import safe_csv_cell, validate_xhs_note_url
 from sentiment_analyzer import SentimentAnalyzer
 
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024
+MAX_IMPORT_ROWS = 5000
+MAX_CSV_COLUMNS = 20
+MAX_TEXT_LENGTH = 10000
+MAX_ACTIVE_SCRAPE_TASKS = 20
+SCRAPE_TASK_THROTTLE_SECONDS = 2
 ALLOWED_CONTENT_TYPES = {'text/csv', 'application/csv', 'application/vnd.ms-excel', 'text/plain', 'application/octet-stream'}
 SENTIMENT_TO_API = {'正面': 'positive', '负面': 'negative', '中性': 'neutral'}
 RUNNING_STATUSES = {'pending', 'waiting_login', 'scraping', 'analyzing', 'reporting'}
@@ -104,11 +108,19 @@ def parse_csv(content):
     if not content:
         raise ServiceError(400, 'EMPTY_FILE', '上传文件为空')
     try:
-        dataframe = pd.read_csv(io.BytesIO(content), encoding='utf-8-sig')
+        dataframe = pd.read_csv(io.BytesIO(content), encoding='utf-8-sig', nrows=MAX_IMPORT_ROWS + 1)
     except UnicodeDecodeError as exc:
         raise ServiceError(400, 'INVALID_ENCODING', 'CSV 必须使用 UTF-8 或 UTF-8 BOM 编码') from exc
     except Exception as exc:
         raise ServiceError(400, 'INVALID_CSV', 'CSV 文件无法解析') from exc
+    if len(dataframe) > MAX_IMPORT_ROWS:
+        raise ServiceError(400, 'TOO_MANY_ROWS', f'CSV 最多包含 {MAX_IMPORT_ROWS} 条数据')
+    if len(dataframe.columns) > MAX_CSV_COLUMNS:
+        raise ServiceError(400, 'TOO_MANY_COLUMNS', f'CSV 最多包含 {MAX_CSV_COLUMNS} 列')
+    text_columns = [column for column in dataframe.columns if pd.api.types.is_object_dtype(dataframe[column].dtype) or pd.api.types.is_string_dtype(dataframe[column].dtype)]
+    for column in text_columns:
+        if dataframe[column].fillna('').astype(str).str.len().gt(MAX_TEXT_LENGTH).any():
+            raise ServiceError(400, 'FIELD_TOO_LONG', f'CSV 单元格不能超过 {MAX_TEXT_LENGTH} 个字符')
     analyzer = SentimentAnalyzer(dataframe=dataframe)
     result = analyzer.run_full_analysis()
     if result is None:
@@ -128,7 +140,8 @@ def import_task(session, storage_root, filename, content_type, content):
     task_dir.mkdir(parents=True, exist_ok=False)
     source_path = task_dir / 'source.csv'
     try:
-        source_path.write_bytes(content)
+        safe_dataframe = analyzer.df.map(safe_csv_cell)
+        safe_dataframe.to_csv(source_path, index=False, encoding='utf-8-sig', quoting=csv.QUOTE_MINIMAL)
         now = utc_now()
         task = Task(
             id=task_id,
@@ -153,7 +166,7 @@ def import_task(session, storage_root, filename, content_type, content):
                 scraped_at=str(row['爬取时间']) if '爬取时间' in analyzer.df.columns and not pd.isna(row['爬取时间']) else None,
             ))
         session.add(AnalysisResult(task_id=task_id, result_json=json.dumps(result, ensure_ascii=False), engine_version='rules-v1', created_at=now))
-        session.add(Artifact(task_id=task_id, artifact_type='source_csv', file_path=str(source_path), file_size=len(content), created_at=now))
+        session.add(Artifact(task_id=task_id, artifact_type='source_csv', file_path=str(source_path), file_size=source_path.stat().st_size, created_at=now))
         session.add(TaskEvent(task_id=task_id, stage='completed', message='CSV 导入与规则分析完成', progress=100, created_at=now))
         session.commit()
     except Exception:
@@ -164,18 +177,30 @@ def import_task(session, storage_root, filename, content_type, content):
 
 
 def create_scrape_task(session, note_url, max_comments):
-    normalized_url = str(note_url or '').strip()
-    parsed = urlparse(normalized_url)
-    hostname = (parsed.hostname or '').lower()
-    if parsed.scheme not in {'http', 'https'} or not (hostname == 'xiaohongshu.com' or hostname.endswith('.xiaohongshu.com')):
-        raise ServiceError(400, 'INVALID_NOTE_URL', '仅支持小红书笔记链接')
-    if not re.search(r'/(explore|discovery/item)/[^/?#]+', parsed.path):
-        raise ServiceError(400, 'INVALID_NOTE_URL', '小红书笔记链接格式无效')
+    try:
+        normalized_url = validate_xhs_note_url(note_url)
+    except ValueError as exc:
+        raise ServiceError(400, 'INVALID_NOTE_URL', str(exc)) from exc
+    try:
+        max_comments = int(max_comments)
+    except (TypeError, ValueError) as exc:
+        raise ServiceError(400, 'INVALID_COMMENT_LIMIT', '评论数量上限无效') from exc
+    if not 1 <= max_comments <= 1000:
+        raise ServiceError(400, 'INVALID_COMMENT_LIMIT', '评论数量必须在 1 到 1000 之间')
+    active_count = session.scalar(select(func.count()).select_from(Task).where(Task.source_type == 'scrape', Task.status.in_(RUNNING_STATUSES)))
+    if active_count >= MAX_ACTIVE_SCRAPE_TASKS:
+        raise ServiceError(429, 'TOO_MANY_ACTIVE_TASKS', '活动采集任务过多，请稍后重试')
+    latest_created_at = session.scalar(select(Task.created_at).where(Task.source_type == 'scrape').order_by(Task.created_at.desc()).limit(1))
     now = utc_now()
+    if latest_created_at:
+        latest = datetime.fromisoformat(latest_created_at)
+        if datetime.now(timezone.utc) - latest < timedelta(seconds=SCRAPE_TASK_THROTTLE_SECONDS):
+            raise ServiceError(429, 'TASK_CREATION_THROTTLED', '采集任务创建过于频繁，请稍后重试')
+    path_parts = [part for part in normalized_url.split('?', 1)[0].split('/') if part]
     task = Task(
         id=uuid4().hex,
         source_type='scrape',
-        source_name=f'小红书笔记 {parsed.path.rstrip("/").split("/")[-1]}',
+        source_name=f'小红书笔记 {path_parts[-1]}',
         source_url=normalized_url,
         status='pending',
         progress=0,
@@ -324,11 +349,6 @@ def list_comments(session, task_id, page, page_size, sentiment=None, keyword=Non
         select(Comment).where(*filters).order_by(order).offset((page - 1) * page_size).limit(page_size)
     ).all()
     return {'items': [comment_to_dict(comment) for comment in comments], 'page': page, 'pageSize': page_size, 'total': total}
-
-
-def safe_csv_cell(value):
-    text = str(value or '')
-    return "'" + text if text.startswith(('=', '+', '-', '@', '\t', '\r')) else text
 
 
 def build_export(session, task_id):

@@ -1,23 +1,23 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
 import { Download, FileCheck2, FileSpreadsheet, RefreshCw } from 'lucide-vue-next'
 import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { taskApi } from '@/api/tasks'
+import { useTaskAutoRefresh } from '@/composables/useTaskAutoRefresh'
 import { useTaskStore } from '@/stores/tasks'
 
 const store = useTaskStore()
+const { refresh } = useTaskAutoRefresh()
 const regenerate = async (id: string) => {
   try {
     await taskApi.regenerateReport(id)
     ElMessage.success('报告生成完成')
-    await store.fetchTasks()
+    await refresh()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '报告生成失败')
   }
 }
-onMounted(() => store.fetchTasks())
 </script>
 
 <template>

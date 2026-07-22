@@ -6,45 +6,53 @@
 """
 
 import time
-import json
 import csv
-import re
 import os
 from datetime import datetime
+from pathlib import Path
 os.environ.setdefault('WDM_LOCAL', '1')
 from selenium import webdriver
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
+
+from safety import safe_csv_cell, validate_xhs_note_url, validate_xhs_page_url
 
 
 class XHSCommentScraper:
-    def __init__(self, headless=False):
+    MAX_COMMENTS = 1000
+    MAX_SCROLL_ATTEMPTS = 100
+    MAX_RUNTIME_SECONDS = 900
+
+    def __init__(self, headless=False, debug_page_path=None, profile_dir=None):
         """初始化爬虫"""
         self.driver = None
         self.headless = headless
+        self.debug_page_path = debug_page_path
+        self.profile_dir = Path(profile_dir).resolve() if profile_dir else None
         self.comments = []
 
     def setup_driver(self):
         """配置浏览器驱动"""
         chrome_options = Options()
         if self.headless:
-            chrome_options.add_argument('--headless')
-        chrome_options.add_argument('--disable-blink-features=AutomationControlled')
-        chrome_options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36')
-        chrome_options.add_experimental_option('excludeSwitches', ['enable-automation'])
-        chrome_options.add_experimental_option('useAutomationExtension', False)
+            chrome_options.add_argument('--headless=new')
+        chrome_options.add_argument('--window-size=1440,1000')
+        chrome_options.add_argument('--disable-notifications')
+        chrome_options.add_argument('--disable-popup-blocking')
+        chrome_options.add_argument('--no-first-run')
+        chrome_options.add_argument('--no-default-browser-check')
+        if self.profile_dir:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            chrome_options.add_argument(f'--user-data-dir={self.profile_dir}')
+            chrome_options.add_argument('--profile-directory=Default')
 
-        # 使用webdriver-manager自动管理ChromeDriver
         service = Service(ChromeDriverManager().install())
         self.driver = webdriver.Chrome(service=service, options=chrome_options)
-        self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
-            'source': 'Object.defineProperty(navigator, "webdriver", {get: () => undefined})'
-        })
+        self.driver.set_page_load_timeout(60)
+        self.driver.set_script_timeout(30)
 
     def scrape_comments(self, note_url, max_comments=100, scroll_pause=2, wait_for_login=30):
         """
@@ -54,87 +62,94 @@ class XHSCommentScraper:
         :param scroll_pause: 滚动间隔时间（秒）
         :param wait_for_login: 等待登录的时间（秒）
         """
+        note_url = validate_xhs_note_url(note_url)
+        max_comments = max(1, min(int(max_comments), self.MAX_COMMENTS))
+        scroll_pause = max(0.5, min(float(scroll_pause), 10.0))
+        wait_for_login = max(0.0, min(float(wait_for_login), 300.0))
+        started_at = time.monotonic()
         if not self.driver:
             self.setup_driver()
 
         print(f"正在访问: {note_url}")
         self.driver.get(note_url)
+        WebDriverWait(self.driver, 30).until(
+            lambda driver: driver.execute_script('return document.readyState') in {'interactive', 'complete'}
+        )
+        validate_xhs_page_url(self.driver.current_url)
 
-        # 等待页面加载和用户登录
-        print(f"\n等待 {wait_for_login} 秒，请在浏览器中登录小红书...")
-        print("如果已经登录，请等待程序自动继续\n")
-        time.sleep(wait_for_login)
+        if self._login_required():
+            print(f"\n当前浏览器会话需要登录，请在 {wait_for_login} 秒内完成扫码...")
+            WebDriverWait(self.driver, wait_for_login).until(lambda driver: not self._login_required())
+            print("登录状态已确认，后续任务将在会话有效期内复用该状态\n")
+        else:
+            print("已复用现有登录状态，无需重复扫码\n")
 
         # 滚动加载更多评论
         print("开始滚动加载评论...")
 
-        # 尝试找到评论容器
         try:
             comment_container = self.driver.find_element(By.CSS_SELECTOR, '.comments-container, [class*="comment-container"]')
-            print("找到评论容器，将在容器内滚动")
-            use_container = True
-        except:
-            print("未找到评论容器，将滚动整个页面")
-            use_container = False
+            scroll_target = self._find_scroll_target(comment_container)
+            print("找到评论区域，将滚动实际承载评论的节点")
+        except Exception:
+            print("未找到评论区域，将滚动整个页面")
             comment_container = None
+            scroll_target = None
 
         scroll_attempts = 0
-        max_scroll_attempts = 50  # 最多滚动50次
-        no_change_count = 0  # 连续无变化次数
+        max_scroll_attempts = min(self.MAX_SCROLL_ATTEMPTS, max(15, (max_comments + 19) // 20 * 6))
+        no_change_count = 0
 
         while scroll_attempts < max_scroll_attempts:
-            # 获取当前评论数
+            validate_xhs_page_url(self.driver.current_url)
+            if time.monotonic() - started_at >= self.MAX_RUNTIME_SECONDS:
+                print("已达到单次采集时限，停止滚动")
+                break
             try:
                 comment_elements = self.driver.find_elements(By.CSS_SELECTOR, '[class*="comment-item"]')
                 current_count = len(comment_elements)
-            except:
+            except Exception:
                 current_count = 0
 
             print(f"第 {scroll_attempts + 1} 次滚动，当前评论数: {current_count}")
 
-            # 如果已经达到目标数量，停止
             if current_count >= max_comments:
                 print(f"已达到目标评论数: {current_count}")
                 break
 
-            # 滚动
-            if use_container and comment_container:
-                # 在评论容器内滚动
-                self.driver.execute_script("arguments[0].scrollTop = arguments[0].scrollHeight", comment_container)
-            else:
-                # 滚动整个页面
-                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            scroll_target = self._find_scroll_target(comment_container) if comment_container else None
+            self._scroll_to_bottom(scroll_target, comment_elements)
 
             time.sleep(scroll_pause)
 
-            # 尝试点击"查看更多评论"或"展开更多"按钮
-            try:
-                more_buttons = self.driver.find_elements(By.XPATH,
-                    "//*[contains(text(), '更多') or contains(text(), '展开') or contains(@class, 'more') or contains(@class, 'load')]")
-                for btn in more_buttons:
-                    try:
-                        if btn.is_displayed() and btn.is_enabled():
-                            self.driver.execute_script("arguments[0].click();", btn)
-                            print("点击了'查看更多'按钮")
-                            time.sleep(1)
-                    except:
-                        pass
-            except:
-                pass
+            click_root = comment_container
+            if click_root is not None:
+                try:
+                    more_buttons = click_root.find_elements(
+                        By.XPATH,
+                        ".//*[(self::button or @role='button') and (normalize-space(.)='查看更多评论' or normalize-space(.)='展开更多回复' or normalize-space(.)='展开更多评论')]",
+                    )
+                    buttons = [item for item in more_buttons if item.is_displayed() and item.is_enabled()][:5]
+                    for button in buttons:
+                        self.driver.execute_script("arguments[0].click();", button)
+                    if buttons:
+                        print(f"点击了 {len(buttons)} 个评论展开按钮")
+                        time.sleep(min(2, scroll_pause))
+                except Exception:
+                    pass
 
-            # 检查评论数是否有变化
             try:
                 new_elements = self.driver.find_elements(By.CSS_SELECTOR, '[class*="comment-item"]')
                 new_count = len(new_elements)
 
                 if new_count == current_count:
                     no_change_count += 1
-                    if no_change_count >= 5:  # 连续5次无变化则停止
-                        print(f"评论数量不再增加，停止滚动")
+                    if no_change_count >= 6:
+                        print("连续多次滚动后评论数量不再增加，页面可能已无更多可见评论")
                         break
                 else:
                     no_change_count = 0
-            except:
+            except Exception:
                 pass
 
             scroll_attempts += 1
@@ -142,19 +157,66 @@ class XHSCommentScraper:
         print(f"滚动完成，共滚动 {scroll_attempts} 次")
 
         # 解析评论数据
-        self._parse_comments()
+        self._parse_comments(max_comments)
 
         return self.comments
 
-    def _parse_comments(self):
+    def _find_scroll_target(self, comment_container):
+        if comment_container is None:
+            return None
+        return self.driver.execute_script(
+            """
+            let node = arguments[0];
+            while (node && node !== document.body) {
+                const style = window.getComputedStyle(node);
+                const scrollable = node.scrollHeight > node.clientHeight + 2;
+                if (scrollable && /(auto|scroll|overlay)/.test(style.overflowY)) return node;
+                node = node.parentElement;
+            }
+            return document.scrollingElement;
+            """,
+            comment_container,
+        )
+
+    def _scroll_to_bottom(self, scroll_target, comment_elements):
+        if comment_elements:
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'end'});", comment_elements[-1])
+        if scroll_target is None:
+            self.driver.execute_script("window.scrollTo(0, document.documentElement.scrollHeight);")
+            return
+        self.driver.execute_script(
+            "arguments[0].scrollTop = arguments[0].scrollHeight; arguments[0].dispatchEvent(new Event('scroll', {bubbles:true}));",
+            scroll_target,
+        )
+
+    def _login_required(self):
+        current_url = str(self.driver.current_url or '').lower()
+        if '/login' in current_url:
+            return True
+        selectors = [
+            '[class*="login-container"]',
+            '[class*="login-modal"]',
+            '[class*="qrcode"]',
+            '[class*="qr-code"]',
+        ]
+        for selector in selectors:
+            try:
+                if any(element.is_displayed() for element in self.driver.find_elements(By.CSS_SELECTOR, selector)):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _parse_comments(self, max_comments=None):
         """解析评论数据"""
         self.comments = []
 
         try:
-            # 保存页面源码用于调试
-            with open("debug_page.html", "w", encoding="utf-8") as f:
-                f.write(self.driver.page_source)
-            print("页面源码已保存到 debug_page.html")
+            if self.debug_page_path:
+                debug_path = os.path.abspath(self.debug_page_path)
+                with open(debug_path, "w", encoding="utf-8") as f:
+                    f.write(self.driver.page_source)
+                print(f"页面源码已保存到: {debug_path}")
 
             # 尝试多种可能的评论选择器
             comment_selectors = [
@@ -180,10 +242,12 @@ class XHSCommentScraper:
             if not comment_elements:
                 print("警告: 未找到评论元素")
                 print("尝试的选择器:", comment_selectors)
-                print("请检查 debug_page.html 文件，查找正确的评论元素class名称")
+                if self.debug_page_path:
+                    print("请检查显式配置的调试页面文件，查找正确的评论元素class名称")
                 return
 
-            for idx, element in enumerate(comment_elements, 1):
+            limit = min(max_comments or self.MAX_COMMENTS, self.MAX_COMMENTS)
+            for idx, element in enumerate(comment_elements[:limit], 1):
                 try:
                     # 尝试多种方式提取文本
                     text = element.text.strip()
@@ -229,14 +293,17 @@ class XHSCommentScraper:
         with open(filename, 'w', newline='', encoding='utf-8-sig') as f:
             writer = csv.DictWriter(f, fieldnames=['序号', '用户名', '评论内容', '发布时间', '点赞数', '爬取时间'])
             writer.writeheader()
-            writer.writerows(self.comments)
+            writer.writerows({key: safe_csv_cell(value) for key, value in row.items()} for row in self.comments[:self.MAX_COMMENTS])
 
         print(f"数据已保存到: {filename}")
 
     def close(self):
         """关闭浏览器"""
         if self.driver:
-            self.driver.quit()
+            try:
+                self.driver.quit()
+            finally:
+                self.driver = None
 
 
 def main():

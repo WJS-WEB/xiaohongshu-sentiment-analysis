@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -12,7 +12,9 @@ from api.main import create_app
 from api.models import Artifact, Task
 from api.worker import DatabaseWorker
 from report_generator import ReportGenerator
+from safety import safe_csv_cell, validate_xhs_note_url, validate_xhs_page_url
 from sentiment_analyzer import SentimentAnalyzer
+from xhs_scraper import XHSCommentScraper
 
 
 class ApiTestCase(unittest.TestCase):
@@ -67,6 +69,12 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(exported.status_code, 200)
         self.assertTrue(exported.content.startswith(b'\xef\xbb\xbf'))
         self.assertIn("'=危险", exported.content.decode('utf-8-sig'))
+        with self.engine.begin() as connection:
+            source_path = connection.exec_driver_sql(
+                "SELECT file_path FROM artifacts WHERE task_id = ? AND artifact_type = 'source_csv'",
+                (task['id'],),
+            ).scalar_one()
+        self.assertIn("'=危险", Path(source_path).read_text(encoding='utf-8-sig'))
 
     def test_rejects_invalid_upload_without_creating_task(self):
         response = self.client.post(
@@ -101,6 +109,55 @@ class ApiTestCase(unittest.TestCase):
         browser = self.client.get('/api/v1/browser/status')
         self.assertEqual(browser.status_code, 200)
         self.assertIn('available', browser.json())
+        self.assertNotIn('browserPath', browser.json())
+
+    def test_rejects_unsafe_scrape_urls_and_throttles_creation(self):
+        invalid_urls = [
+            'http://www.xiaohongshu.com/explore/abc',
+            'https://evil.xiaohongshu.com/explore/abc',
+            'https://www.xiaohongshu.com.evil.example/explore/abc',
+            'https://user@www.xiaohongshu.com/explore/abc',
+            'https://www.xiaohongshu.com:444/explore/abc',
+            'https://www.xiaohongshu.com/explore/abc/extra',
+        ]
+        for url in invalid_urls:
+            response = self.client.post('/api/v1/tasks/scrape', json={'noteUrl': url, 'maxComments': 10})
+            self.assertEqual(response.status_code, 400, url)
+        first = self.client.post(
+            '/api/v1/tasks/scrape',
+            json={'noteUrl': 'https://www.xiaohongshu.com/explore/first', 'maxComments': 10},
+        )
+        self.assertEqual(first.status_code, 201)
+        second = self.client.post(
+            '/api/v1/tasks/scrape',
+            json={'noteUrl': 'https://www.xiaohongshu.com/explore/second', 'maxComments': 10},
+        )
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.json()['code'], 'TASK_CREATION_THROTTLED')
+        over_limit = self.client.post(
+            '/api/v1/tasks/scrape',
+            json={'noteUrl': 'https://www.xiaohongshu.com/explore/large', 'maxComments': 1001},
+        )
+        self.assertEqual(over_limit.status_code, 422)
+
+    def test_rejects_new_scrape_when_active_task_limit_is_reached(self):
+        with patch('api.service.MAX_ACTIVE_SCRAPE_TASKS', 0):
+            response = self.client.post(
+                '/api/v1/tasks/scrape',
+                json={'noteUrl': 'https://www.xiaohongshu.com/explore/limited', 'maxComments': 10},
+            )
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.json()['code'], 'TOO_MANY_ACTIVE_TASKS')
+
+    def test_upload_limits_rows_fields_and_size(self):
+        oversized = b'x' * (10 * 1024 * 1024 + 1)
+        response = self.client.post('/api/v1/tasks/import', files={'file': ('large.csv', oversized, 'text/csv')})
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()['code'], 'FILE_TOO_LARGE')
+        long_cell = ('用户名,评论内容,发布时间,点赞数\n用户,' + '字' * 10001 + ',刚刚,1').encode('utf-8')
+        response = self.client.post('/api/v1/tasks/import', files={'file': ('long.csv', long_cell, 'text/csv')})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()['code'], 'FIELD_TOO_LONG')
 
     def test_report_generation_and_download_escape_special_text(self):
         response = self.import_csv()
@@ -131,6 +188,15 @@ class FakeScraper:
 
     def close(self):
         self.closed = True
+
+
+class FailingScraper(FakeScraper):
+    def scrape_comments(self, note_url, max_comments):
+        raise RuntimeError('C:\\secret\\driver.exe token=private')
+
+    def close(self):
+        self.closed = True
+        raise RuntimeError('close failed')
 
 
 class WorkerTestCase(unittest.TestCase):
@@ -180,8 +246,159 @@ class WorkerTestCase(unittest.TestCase):
             task = session.get(Task, self.task_id)
             self.assertEqual(task.status, 'completed')
 
+    def test_worker_redacts_internal_errors_and_tolerates_close_failure(self):
+        failing = FailingScraper()
+        worker = DatabaseWorker(self.app.state.session_factory, self.app.state.storage_root, lambda: failing)
+        self.assertTrue(worker.run_once())
+        with self.app.state.session_factory() as session:
+            task = session.get(Task, self.task_id)
+            self.assertEqual(task.status, 'failed')
+            self.assertEqual(task.error_message, '采集任务执行失败，请检查链接、登录状态或稍后重试')
+            self.assertNotIn('secret', task.error_message)
+        self.assertTrue(failing.closed)
+
+
+class SafetyTestCase(unittest.TestCase):
+    def test_url_validation_and_formula_sanitizing(self):
+        valid_urls = [
+            'https://www.xiaohongshu.com/explore/abc123',
+            'https://xiaohongshu.com/discovery/item/abc123?xsec_token=test',
+        ]
+        for url in valid_urls:
+            self.assertEqual(validate_xhs_note_url(url), url)
+        self.assertEqual(validate_xhs_page_url('https://www.xiaohongshu.com/login'), 'https://www.xiaohongshu.com/login')
+        self.assertEqual(safe_csv_cell('=1+1'), "'=1+1")
+        self.assertEqual(safe_csv_cell('普通文本'), '普通文本')
+
+    def test_scraper_disables_debug_dump_by_default_and_releases_driver(self):
+        scraper = XHSCommentScraper()
+        scraper.driver = Mock()
+        scraper.driver.find_elements.return_value = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            debug_path = Path(temp_dir) / 'debug.html'
+            with patch.object(scraper, 'debug_page_path', None):
+                scraper._parse_comments()
+            self.assertFalse(debug_path.exists())
+        driver = scraper.driver
+        scraper.close()
+        driver.quit.assert_called_once_with()
+        self.assertIsNone(scraper.driver)
+
+    def test_scraper_csv_export_sanitizes_formulas_and_caps_rows(self):
+        scraper = XHSCommentScraper()
+        scraper.comments = [
+            {'序号': index, '用户名': '=危险', '评论内容': '+执行', '发布时间': '-1', '点赞数': '@cmd', '爬取时间': '现在'}
+            for index in range(1, scraper.MAX_COMMENTS + 2)
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / 'comments.csv'
+            scraper.save_to_csv(output)
+            lines = output.read_text(encoding='utf-8-sig').splitlines()
+        self.assertEqual(len(lines), scraper.MAX_COMMENTS + 1)
+        self.assertIn("'=危险", lines[1])
+
+    def test_scraper_only_clicks_exact_comment_buttons_inside_container(self):
+        scraper = XHSCommentScraper()
+        driver = Mock()
+        container = Mock()
+        scroll_target = Mock()
+        button = Mock()
+        button.is_displayed.return_value = True
+        button.is_enabled.return_value = True
+        driver.current_url = 'https://www.xiaohongshu.com/explore/abc'
+        driver.execute_script.side_effect = lambda script, *args: 'complete' if 'document.readyState' in script else scroll_target if 'getComputedStyle' in script else None
+        driver.find_element.return_value = container
+        driver.find_elements.return_value = []
+        container.find_elements.return_value = [button]
+        scraper.driver = driver
+        with patch('xhs_scraper.time.sleep'), patch.object(scraper, '_parse_comments'):
+            scraper.scrape_comments('https://www.xiaohongshu.com/explore/abc', max_comments=1, wait_for_login=0)
+        container.find_elements.assert_called()
+        xpath = container.find_elements.call_args.args[1]
+        self.assertIn("normalize-space(.)='查看更多评论'", xpath)
+        self.assertNotIn("contains(@class", xpath)
+        driver.execute_script.assert_any_call('arguments[0].click();', button)
+
+    def test_scraper_finds_scrollable_ancestor_and_scrolls_last_comment(self):
+        scraper = XHSCommentScraper()
+        driver = Mock()
+        container = Mock()
+        scroll_target = Mock()
+        last_comment = Mock()
+        driver.execute_script.return_value = scroll_target
+        scraper.driver = driver
+        self.assertIs(scraper._find_scroll_target(container), scroll_target)
+        scraper._scroll_to_bottom(scroll_target, [Mock(), last_comment])
+        driver.execute_script.assert_any_call("arguments[0].scrollIntoView({block: 'end'});", last_comment)
+        driver.execute_script.assert_any_call(
+            "arguments[0].scrollTop = arguments[0].scrollHeight; arguments[0].dispatchEvent(new Event('scroll', {bubbles:true}));",
+            scroll_target,
+        )
+
+    def test_scraper_uses_persistent_profile_and_skips_login_wait_when_authenticated(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            scraper = XHSCommentScraper(profile_dir=Path(temp_dir) / 'profile')
+            driver = Mock()
+            driver.current_url = 'https://www.xiaohongshu.com/explore/abc'
+            driver.execute_script.return_value = 'complete'
+            driver.find_elements.return_value = []
+            driver.find_element.side_effect = Exception('没有评论容器')
+            scraper.driver = driver
+            with patch('xhs_scraper.time.sleep'), patch.object(scraper, '_parse_comments'):
+                scraper.scrape_comments('https://www.xiaohongshu.com/explore/abc', max_comments=1, wait_for_login=1)
+            self.assertFalse(scraper._login_required())
+
+    def test_driver_configures_project_profile(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile = Path(temp_dir) / 'profile'
+            scraper = XHSCommentScraper(profile_dir=profile)
+            with patch('xhs_scraper.ChromeDriverManager.install', return_value='driver.exe'), patch('xhs_scraper.webdriver.Chrome') as chrome:
+                driver = chrome.return_value
+                scraper.setup_driver()
+            options = chrome.call_args.kwargs['options']
+            self.assertIn(f'--user-data-dir={profile.resolve()}', options.arguments)
+            self.assertTrue(profile.is_dir())
+            driver.set_page_load_timeout.assert_called_once_with(60)
+
 
 class PdfTestCase(unittest.TestCase):
+    def report_result(self):
+        return {
+            '基础统计': {
+                '总评论数': 12,
+                '用户数': 7,
+                '总点赞数': 256,
+                '平均点赞数': 21.3,
+                '最高点赞数': 128,
+                '平均评论长度': 18.5,
+            },
+            '情感分析': {
+                '正面评论数': 7,
+                '负面评论数': 3,
+                '中性评论数': 2,
+                '正面占比': '58.3%',
+                '负面占比': '25%',
+                '中性占比': '16.7%',
+            },
+            '关键词': [
+                {'关键词': '<新品&推荐>', '权重': 0.82},
+                {'关键词': '体验', '权重': 0.53},
+            ],
+            '热门评论': [
+                {
+                    '用户名': '<用户&>',
+                    '评论内容': '<script>alert(1)</script>\n第二行 & 更多内容',
+                    '点赞数': 128,
+                    '发布时间': '<刚刚>',
+                },
+            ],
+            '活跃用户': [
+                {'用户名': '<活跃&用户>', '评论数': 4},
+                {'用户名': '用户B', '评论数': 2},
+            ],
+            '时间分布': {'小时内': 5, '天内': 4, '其他': 3},
+        }
+
     def test_uses_portable_font_fallback(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / 'report.pdf'
@@ -197,6 +414,40 @@ class PdfTestCase(unittest.TestCase):
                 self.assertEqual(generator.font_name, 'STSong-Light')
                 self.assertTrue(generator.generate())
             self.assertTrue(output.read_bytes().startswith(b'%PDF'))
+
+    def test_generates_full_report_with_visual_sections_and_escaped_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / 'full-report.pdf'
+            generator = ReportGenerator(self.report_result(), str(output))
+            self.assertTrue(generator.generate())
+            content = output.read_bytes()
+            self.assertTrue(content.startswith(b'%PDF'))
+            self.assertGreater(len(content), 8000)
+            self.assertGreaterEqual(content.count(b'/Type /Page'), 2)
+
+    def test_generates_report_with_missing_and_invalid_values(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / 'empty-report.pdf'
+            result = {
+                '基础统计': {'总评论数': 'invalid', '平均点赞数': None},
+                '情感分析': {'正面占比': 'invalid%', '负面占比': float('nan')},
+                '关键词': [{'关键词': '<b>未闭合', '权重': 'invalid'}],
+                '热门评论': [{'用户名': None, '评论内容': 'A & B < C', '点赞数': '-10'}],
+                '活跃用户': [{'用户名': '<用户>', '评论数': None}],
+            }
+            generator = ReportGenerator(result, str(output))
+            self.assertTrue(generator.generate())
+            self.assertTrue(output.read_bytes().startswith(b'%PDF'))
+
+    def test_generate_can_be_called_twice_without_duplicating_story(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / 'repeat-report.pdf'
+            generator = ReportGenerator(self.report_result(), str(output))
+            self.assertTrue(generator.generate())
+            first_size = output.stat().st_size
+            self.assertTrue(generator.generate())
+            second_size = output.stat().st_size
+            self.assertLess(abs(second_size - first_size), 500)
 
 
 class AnalyzerBoundaryTestCase(unittest.TestCase):

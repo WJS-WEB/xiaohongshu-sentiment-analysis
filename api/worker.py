@@ -9,6 +9,7 @@ from sqlalchemy import delete, select, update
 from api.database import create_database_engine, create_session_factory, default_database_url
 from api.models import AnalysisResult, Artifact, Comment, Task, TaskEvent
 from api.service import SENTIMENT_TO_API, generate_report, utc_now
+from safety import safe_csv_cell
 from sentiment_analyzer import SentimentAnalyzer
 from xhs_scraper import XHSCommentScraper
 
@@ -17,7 +18,8 @@ class DatabaseWorker:
     def __init__(self, session_factory, storage_root, scraper_factory=None):
         self.session_factory = session_factory
         self.storage_root = Path(storage_root)
-        self.scraper_factory = scraper_factory or (lambda: XHSCommentScraper(headless=False))
+        profile_dir = self.storage_root / 'browser-profile'
+        self.scraper_factory = scraper_factory or (lambda: XHSCommentScraper(headless=False, profile_dir=profile_dir))
 
     def run_once(self):
         task_id = self._claim_task()
@@ -27,6 +29,7 @@ class DatabaseWorker:
         return True
 
     def run_forever(self, poll_interval=2):
+        poll_interval = max(0.5, min(float(poll_interval), 60.0))
         self.recover_interrupted_tasks()
         while True:
             if not self.run_once():
@@ -106,13 +109,23 @@ class DatabaseWorker:
                     now = utc_now()
                     task.status = 'failed'
                     task.error_code = 'WORKER_FAILED'
-                    task.error_message = str(exc)
+                    task.error_message = self._public_error_message(exc)
                     task.updated_at = now
-                    session.add(TaskEvent(task_id=task.id, stage='failed', message=str(exc), progress=task.progress, created_at=now))
+                    session.add(TaskEvent(task_id=task.id, stage='failed', message=task.error_message, progress=task.progress, created_at=now))
                     session.commit()
         finally:
             if scraper is not None:
-                scraper.close()
+                try:
+                    scraper.close()
+                except Exception:
+                    pass
+
+    def _public_error_message(self, exc):
+        if isinstance(exc, ValueError):
+            message = str(exc).strip()
+            if message in {'未采集到有效评论', '评论分析失败'} or message.startswith('CSV '):
+                return message[:200]
+        return '采集任务执行失败，请检查链接、登录状态或稍后重试'
 
     def _set_stage(self, session, task, status, progress, message):
         now = utc_now()
@@ -126,7 +139,12 @@ class DatabaseWorker:
         task_dir = self.storage_root / 'tasks' / task.id
         task_dir.mkdir(parents=True, exist_ok=True)
         source_path = task_dir / 'source.csv'
-        analyzer.df.to_csv(source_path, index=False, encoding='utf-8-sig', quoting=csv.QUOTE_MINIMAL)
+        analyzer.df.map(safe_csv_cell).to_csv(
+            source_path,
+            index=False,
+            encoding='utf-8-sig',
+            quoting=csv.QUOTE_MINIMAL,
+        )
         session.execute(delete(Comment).where(Comment.task_id == task.id))
         session.execute(delete(AnalysisResult).where(AnalysisResult.task_id == task.id))
         for _, row in analyzer.df.iterrows():

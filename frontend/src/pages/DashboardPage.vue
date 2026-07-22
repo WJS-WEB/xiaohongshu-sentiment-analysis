@@ -7,14 +7,15 @@ import MetricCard from '@/components/MetricCard.vue'
 import TaskTable from '@/components/TaskTable.vue'
 import { useTaskStore } from '@/stores/tasks'
 import { taskApi } from '@/api/tasks'
+import { useTaskAutoRefresh } from '@/composables/useTaskAutoRefresh'
 
 const store = useTaskStore()
 const router = useRouter()
 const completionRate = computed(() => store.tasks.length ? Math.round(store.completedCount / store.tasks.length * 100) : 0)
 const browserMessage = ref('正在检查浏览器环境')
+useTaskAutoRefresh()
 
 onMounted(async () => {
-  store.fetchTasks()
   try {
     browserMessage.value = (await taskApi.browserStatus()).message
   } catch (error) {

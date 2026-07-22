@@ -9,12 +9,12 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from api.database import Base, create_database_engine, create_session_factory, default_database_url
-from api.service import ServiceError, build_export, cancel_task, create_scrape_task, generate_report, get_analysis, get_report_path, import_task, list_comments, list_tasks, retry_task, task_detail, task_to_dict
+from api.service import MAX_UPLOAD_SIZE, ServiceError, build_export, cancel_task, create_scrape_task, generate_report, get_analysis, get_report_path, import_task, list_comments, list_tasks, retry_task, task_detail, task_to_dict
 
 
 class CreateScrapeTaskRequest(BaseModel):
     noteUrl: str = Field(min_length=1, max_length=2048)
-    maxComments: int = Field(ge=1, le=5000)
+    maxComments: int = Field(ge=1, le=1000)
 
 
 def create_app(database_url=None, storage_root=None):
@@ -47,9 +47,12 @@ def create_app(database_url=None, storage_root=None):
 
     @app.post('/api/v1/tasks/import', status_code=201)
     async def upload_csv(file: UploadFile = File(...), session=Depends(get_session)):
-        content = await file.read()
-        task = import_task(session, app.state.storage_root, file.filename, file.content_type, content)
-        return task_to_dict(task)
+        try:
+            content = await file.read(MAX_UPLOAD_SIZE + 1)
+            task = import_task(session, app.state.storage_root, file.filename, file.content_type, content)
+            return task_to_dict(task)
+        finally:
+            await file.close()
 
     @app.post('/api/v1/tasks/scrape', status_code=201)
     def create_scrape(payload: CreateScrapeTaskRequest, session=Depends(get_session)):
@@ -130,7 +133,6 @@ def create_app(database_url=None, storage_root=None):
         return {
             'available': browser_path is not None,
             'browser': 'chrome' if browser_path else None,
-            'browserPath': browser_path,
             'message': 'Chrome 浏览器已就绪' if browser_path else '未检测到 Chrome 浏览器',
         }
 

@@ -14,12 +14,12 @@ export const useTaskStore = defineStore('tasks', {
   },
   actions: {
     async fetchTasks() {
+      if (this.loading) return
       this.loading = true
       this.error = ''
       try {
         this.tasks = await taskApi.list()
       } catch (error) {
-        this.tasks = []
         this.error = error instanceof Error ? error.message : 'API 连接失败'
       } finally {
         this.loading = false
