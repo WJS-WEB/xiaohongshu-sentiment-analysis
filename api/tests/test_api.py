@@ -297,7 +297,7 @@ class SafetyTestCase(unittest.TestCase):
         self.assertEqual(len(lines), scraper.MAX_COMMENTS + 1)
         self.assertIn("'=危险", lines[1])
 
-    def test_scraper_only_clicks_exact_comment_buttons_inside_container(self):
+    def test_scraper_clicks_dynamic_reply_buttons_inside_container(self):
         scraper = XHSCommentScraper()
         driver = Mock()
         container = Mock()
@@ -309,15 +309,60 @@ class SafetyTestCase(unittest.TestCase):
         driver.execute_script.side_effect = lambda script, *args: 'complete' if 'document.readyState' in script else scroll_target if 'getComputedStyle' in script else None
         driver.find_element.return_value = container
         driver.find_elements.return_value = []
-        container.find_elements.return_value = [button]
+        button.text = '查看全部 12 条回复'
+        button.get_attribute.side_effect = lambda name: None
+        container.find_elements.side_effect = [[button], []]
         scraper.driver = driver
         with patch('xhs_scraper.time.sleep'), patch.object(scraper, '_parse_comments'):
             scraper.scrape_comments('https://www.xiaohongshu.com/explore/abc', max_comments=1, wait_for_login=0)
         container.find_elements.assert_called()
-        xpath = container.find_elements.call_args.args[1]
-        self.assertIn("normalize-space(.)='查看更多评论'", xpath)
-        self.assertNotIn("contains(@class", xpath)
+        xpath = container.find_elements.call_args_list[0].args[1]
+        self.assertIn("contains(@class, 'show-more')", xpath)
         driver.execute_script.assert_any_call('arguments[0].click();', button)
+
+    def test_scraper_reply_button_matching_supports_text_variants(self):
+        scraper = XHSCommentScraper()
+        scraper.driver = Mock()
+        container = Mock()
+        buttons = []
+        for text in ['展开 3 条回复', '查看全部 12 条回复', '还有 5 条回复', '展开更多评论']:
+            button = Mock()
+            button.text = text
+            button.is_displayed.return_value = True
+            button.is_enabled.return_value = True
+            button.get_attribute.side_effect = lambda name: None
+            button.find_element.side_effect = Exception('no owner')
+            buttons.append(button)
+        ignored = Mock()
+        ignored.text = '回复作者'
+        ignored.is_displayed.return_value = True
+        ignored.is_enabled.return_value = True
+        ignored.get_attribute.side_effect = lambda name: None
+        ignored.find_element.side_effect = Exception('no owner')
+        container.find_elements.return_value = buttons + [ignored]
+        matches = scraper._find_reply_buttons(container, {})
+        self.assertEqual(len(matches), 4)
+
+    def test_scraper_expands_more_than_five_reply_buttons(self):
+        scraper = XHSCommentScraper()
+        scraper.driver = Mock()
+        container = Mock()
+        buttons = []
+        for index in range(8):
+            button = Mock()
+            button.text = f'展开 {index + 1} 条回复'
+            button.is_displayed.return_value = True
+            button.is_enabled.return_value = True
+            button.get_attribute.side_effect = lambda name: None
+            button.find_element.side_effect = Exception('no owner')
+            button.find_element.side_effect = Exception('no owner')
+            buttons.append(button)
+        container.find_elements.side_effect = [buttons, []]
+        with patch('xhs_scraper.time.sleep'):
+            expanded = scraper._expand_replies(container, {})
+        self.assertEqual(expanded, 8)
+        click_calls = [call for call in scraper.driver.execute_script.call_args_list if call.args[0] == 'arguments[0].click();']
+        self.assertEqual(len(click_calls), 8)
 
     def test_scraper_finds_scrollable_ancestor_and_scrolls_last_comment(self):
         scraper = XHSCommentScraper()

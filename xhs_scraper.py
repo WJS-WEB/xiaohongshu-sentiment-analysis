@@ -8,6 +8,7 @@
 import time
 import csv
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 os.environ.setdefault('WDM_LOCAL', '1')
@@ -99,6 +100,7 @@ class XHSCommentScraper:
         scroll_attempts = 0
         max_scroll_attempts = min(self.MAX_SCROLL_ATTEMPTS, max(15, (max_comments + 19) // 20 * 6))
         no_change_count = 0
+        processed_reply_keys = {}
 
         while scroll_attempts < max_scroll_attempts:
             validate_xhs_page_url(self.driver.current_url)
@@ -113,42 +115,31 @@ class XHSCommentScraper:
 
             print(f"第 {scroll_attempts + 1} 次滚动，当前评论数: {current_count}")
 
-            if current_count >= max_comments:
-                print(f"已达到目标评论数: {current_count}")
-                break
-
             scroll_target = self._find_scroll_target(comment_container) if comment_container else None
             self._scroll_to_bottom(scroll_target, comment_elements)
 
             time.sleep(scroll_pause)
 
-            click_root = comment_container
-            if click_root is not None:
-                try:
-                    more_buttons = click_root.find_elements(
-                        By.XPATH,
-                        ".//*[(self::button or @role='button') and (normalize-space(.)='查看更多评论' or normalize-space(.)='展开更多回复' or normalize-space(.)='展开更多评论')]",
-                    )
-                    buttons = [item for item in more_buttons if item.is_displayed() and item.is_enabled()][:5]
-                    for button in buttons:
-                        self.driver.execute_script("arguments[0].click();", button)
-                    if buttons:
-                        print(f"点击了 {len(buttons)} 个评论展开按钮")
-                        time.sleep(min(2, scroll_pause))
-                except Exception:
-                    pass
+            expanded_count = self._expand_replies(comment_container, processed_reply_keys)
+            if expanded_count:
+                print(f"点击了 {expanded_count} 个评论展开按钮")
+                time.sleep(min(3, max(1, scroll_pause)))
 
             try:
                 new_elements = self.driver.find_elements(By.CSS_SELECTOR, '[class*="comment-item"]')
                 new_count = len(new_elements)
+                pending_reply_count = len(self._find_reply_buttons(comment_container, processed_reply_keys))
 
-                if new_count == current_count:
+                if new_count == current_count and not expanded_count and not pending_reply_count:
                     no_change_count += 1
                     if no_change_count >= 6:
                         print("连续多次滚动后评论数量不再增加，页面可能已无更多可见评论")
                         break
                 else:
                     no_change_count = 0
+                if new_count >= max_comments and not pending_reply_count:
+                    print(f"已达到目标评论数: {new_count}")
+                    break
             except Exception:
                 pass
 
@@ -160,6 +151,80 @@ class XHSCommentScraper:
         self._parse_comments(max_comments)
 
         return self.comments
+
+    def _find_reply_buttons(self, comment_container, processed_reply_keys):
+        root = comment_container or self.driver
+        try:
+            candidates = root.find_elements(
+                By.XPATH,
+                ".//*[self::button or @role='button' or @tabindex='0' or contains(@class, 'show-more') or contains(@class, 'more-repl') or contains(@class, 'reply-more')]",
+            )
+        except Exception:
+            return []
+        buttons = []
+        for index, button in enumerate(candidates):
+            try:
+                if not button.is_enabled():
+                    continue
+                text = ' '.join((button.text or '').split())
+                aria = ' '.join((button.get_attribute('aria-label') or '').split())
+                expanded = (button.get_attribute('aria-expanded') or '').lower()
+                class_name = button.get_attribute('class') or ''
+                label = f'{text} {aria}'
+                normalized = re.sub(r'\d+', '', label).replace(' ', '')
+                if expanded == 'true' and 'show-more' not in class_name:
+                    continue
+                if not re.search(r'(回复|评论)', normalized):
+                    continue
+                if not re.search(r'(展开|查看|还有|更多|全部)', normalized):
+                    continue
+                try:
+                    owner = button.find_element(By.XPATH, "ancestor::*[contains(@class, 'comment-item') or contains(@class, 'CommentItem')][1]")
+                    owner_text = ' '.join((owner.text or '').split())[:120] if isinstance(owner.text, str) else str(index)
+                except Exception:
+                    owner_text = str(index)
+                key = button.get_attribute('data-id') or button.get_attribute('id') or f'{normalized}:{owner_text}'
+                if processed_reply_keys.get(key, 0) < 20:
+                    buttons.append((key, button))
+            except Exception:
+                continue
+        return buttons
+
+    def _expand_replies(self, comment_container, processed_reply_keys):
+        expanded_count = 0
+        for _ in range(10):
+            try:
+                clicked = self.driver.execute_script(
+                    r"""
+                    const root = arguments[0] || document;
+                    const candidates = Array.from(root.querySelectorAll('.show-more, [class*="more-repl"], [class*="reply-more"], button, [role="button"]'));
+                    const targets = candidates.filter((element) => {
+                        const text = (element.innerText || element.textContent || element.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+                        return /(回复|评论)/.test(text) && /(展开|查看|还有|更多|全部|下一页)/.test(text) && (element.classList.contains('show-more') || element.getAttribute('aria-expanded') !== 'true');
+                    });
+                    targets.forEach((element) => { element.scrollIntoView({block: 'center'}); element.click(); });
+                    return targets.length;
+                    """,
+                    comment_container,
+                ) or 0
+                expanded_count += int(clicked)
+                if clicked:
+                    time.sleep(0.5)
+                    continue
+            except Exception:
+                pass
+            buttons = self._find_reply_buttons(comment_container, processed_reply_keys)
+            if not buttons:
+                break
+            for key, button in buttons:
+                processed_reply_keys[key] = processed_reply_keys.get(key, 0) + 1
+                try:
+                    self.driver.execute_script("arguments[0].click();", button)
+                    expanded_count += 1
+                except Exception:
+                    continue
+            time.sleep(0.3)
+        return expanded_count
 
     def _find_scroll_target(self, comment_container):
         if comment_container is None:
